@@ -128,7 +128,9 @@ export const PANEL_CSS = `
 .dsh-fm [data-fm-code] .cm-scroller{overflow:auto;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2}
 .dsh-fm [data-fm-code] .cm-content{padding:16px}
 .dsh-fm [data-fm-code-wrap=true]>pre,.dsh-fm [data-fm-code-wrap=true]>.fm-editor{white-space:pre-wrap;overflow-wrap:anywhere}
-.dsh-fm [data-fm-code] .cm-gutters{border:0;background:transparent;color:var(--dsw-alias-label-secondary)}
+.dsh-fm [data-fm-code] .cm-gutters{border:0;border-right:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);user-select:none}
+.dsh-fm [data-fm-code] .cm-lineNumbers .cm-gutterElement{padding:0 10px 0 12px;min-width:2.5em;text-align:right;font-variant-numeric:tabular-nums}
+.dsh-fm [data-fm-code-wrap=true] .cm-lineNumbers .cm-gutterElement{padding:0 6px 0 8px;min-width:2em}
 .dsh-fm .fm-code-language,.dsh-fm .fm-code-note{font-size:11px;line-height:1.6;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;padding:6px 16px 0}
 .dsh-fm .fm-code-language{white-space:nowrap}
 /* R23: the panel is the responsive boundary, including a Pad split window.

@@ -161,6 +161,8 @@ export const DELETE_IO_CONCURRENCY = 8;
 
 /** Task-history close bounds: records per request and distinct-select duplicate check. */
 export const ACTIVITY_DISMISS_MAX_ITEMS = 256;
+/** Maximum dismissed terminal (completed/cancelled) records retained per table when no recovery proof is present. */
+export const DISMISSED_HISTORY_LIMIT = 200;
 
 /** Watch bounds: targets per subscription, retained records, SSE heartbeat and queue. */
 export const WATCH_MAX_TARGETS = 128;

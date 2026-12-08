@@ -9,7 +9,7 @@ import { DELETE_SCOPE, DELETE_PLAN_MAX_PENDING, DELETE_PLAN_MAX_SELECTIONS, DIRE
 import { deleteTree, type DeletionEffect } from './delete-tree.js';
 import { detectLineEndings, preserveLineEndings } from './line-endings.js';
 import {
-  chargeVerification, createIO, createVerificationBudget,
+  chargeVerification, createIO, createVerificationBudget, mapWithConcurrency,
   type EntryKind, type EntryView, type RootPathRef, type UnaddressableEntry, type VerificationBudget,
 } from './io.js';
 import { renameCompatibilityAvailable, renameNoReplace } from './atomic-rename.js';
@@ -316,10 +316,16 @@ export function createManager(options: ManagerOptions = {}) {
         const childPath = parts.length ? `${parts.join('/')}/${child.name}` : child.name;
         if (pathViolation(childPath, false) === undefined) total++;
       }
-      for (const child of selected) {
+      const selectedStats = await mapWithConcurrency(
+        selected,
+        16,
+        child => fs.lstat(fdPath(directory, child.name), { bigint: true }),
+      );
+      for (let index = 0; index < selected.length; index++) {
+        const child = selected[index]!;
+        const stat = selectedStats[index] as BigIntStats;
         const childPath = parts.length ? `${parts.join('/')}/${child.name}` : child.name;
         const violation = pathViolation(childPath, false);
-        const stat = await fs.lstat(fdPath(directory, child.name), { bigint: true });
         // A name the grammar cannot express is shown with a reason; it never
         // fails the page and never becomes an addressable path.
         if (violation !== undefined) {
@@ -451,14 +457,14 @@ export function createManager(options: ManagerOptions = {}) {
     if (typeof version !== 'string' || version.length === 0) fail('VERSION_REQUIRED', 'An expected file version is required.', 409);
   }
 
-  function textBytes(text: unknown, previous: { text: string; bom: boolean } | null): Buffer {
+  function encodeText(text: unknown, previous: { text: string; bom: boolean } | null): { normalized: string; bytes: Buffer } {
     if (typeof text !== 'string' || text.includes('\0') || /[\uD800-\uDFFF]/u.test(text)) {
       fail('INVALID_TEXT', 'Expected a valid Unicode text string without NUL characters.');
     }
     const normalized = previous ? preserveLineEndings(text, previous.text) : text;
     const bytes = Buffer.from(`${previous?.bom ? '\ufeff' : ''}${normalized}`, 'utf8');
     if (bytes.length > maxTextBytes) fail('TOO_LARGE', 'The text exceeds the configured editing limit.', 413);
-    return bytes;
+    return { normalized, bytes };
   }
 
   /** File data is staged beside the destination; no partial body is published. */
@@ -469,7 +475,7 @@ export function createManager(options: ManagerOptions = {}) {
       const previous = create ? null : await readText(ref);
       if (previous && previous.version !== expectedVersion) fail('VERSION_CONFLICT', 'The file changed since it was opened.', 409);
       if (previous && (previous.mode & 0o6000)) fail('UNSUPPORTED_ENTRY', 'Editing set-ID files is not supported.', 422);
-      const bytes = textBytes(text, previous);
+      const { normalized, bytes } = encodeText(text, previous);
       const temporaryName = `.dsh-fm-${randomUUID()}.tmp`;
       const temporaryPath = fdPath(location.parent, temporaryName);
       let temporary: FileHandle | undefined;
@@ -483,8 +489,20 @@ export function createManager(options: ManagerOptions = {}) {
         await temporary.sync();
         await verifyParent(location);
         const namedTemporary = await fs.lstat(temporaryPath, { bigint: true });
-        if (identity(namedTemporary) !== identity(await temporary.stat({ bigint: true }))) fail('PATH_CHANGED', 'The staging file was replaced.', 409);
-        if (previous && (await readText(ref)).version !== expectedVersion) fail('VERSION_CONFLICT', 'The file changed before publication.', 409);
+        const writtenStat = await temporary.stat({ bigint: true });
+        if (identity(namedTemporary) !== identity(writtenStat)) fail('PATH_CHANGED', 'The staging file was replaced.', 409);
+        if (previous) {
+          let currentStat: BigIntStats;
+          try { currentStat = await fs.lstat(location.address, { bigint: true }); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') fail('VERSION_CONFLICT', 'The file was removed before publication.', 409);
+            throw error;
+          }
+          const previousStamp = previous.version.slice(0, previous.version.lastIndexOf(':'));
+          if (!currentStat.isFile() || currentStat.isSymbolicLink() || stamp(currentStat) !== previousStamp) {
+            fail('VERSION_CONFLICT', 'The file changed before publication.', 409);
+          }
+        }
         if (signal?.aborted) fail('CANCELLED', 'The operation was cancelled before publication.', 499);
         await verifyParent(location);
         if (create) {
@@ -496,11 +514,31 @@ export function createManager(options: ManagerOptions = {}) {
         }
         published = true;
         await location.parent.sync();
-        const saved = await readText(ref);
-        if (!saved.version.endsWith(`:${createHash('sha256').update(bytes).digest('hex')}`)) {
+        const publishedStat = await temporary.stat({ bigint: true });
+        const namedPublished = await fs.lstat(location.address, { bigint: true });
+        if (!namedPublished.isFile() || namedPublished.isSymbolicLink()
+          || identity(namedPublished) !== identity(writtenStat)
+          || namedPublished.size !== BigInt(bytes.length)
+          || namedPublished.mtimeNs !== writtenStat.mtimeNs
+          || stamp(namedPublished) !== stamp(publishedStat)) {
           fail('VERSION_CONFLICT', 'The file changed immediately after publication; keep the local draft.', 409, { committed: true });
         }
-        return saved;
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+        const returnedText = previous?.bom
+          ? normalized
+          : (hasBom && normalized.startsWith('\ufeff') ? normalized.slice(1) : normalized);
+        return {
+          rootId: location.root.id,
+          path: location.path,
+          text: returnedText,
+          bytes: bytes.length,
+          version: `${stamp(namedPublished)}:${digest}`,
+          encoding: 'utf-8',
+          bom: hasBom,
+          newline: detectLineEndings(returnedText),
+          mode: Number(namedPublished.mode & 0o7777n),
+        };
       } catch (error) {
         primaryError = error as FileManagerError;
         if (published) (error as FileManagerError).details = { ...((error as FileManagerError).details ?? {}), committed: true };

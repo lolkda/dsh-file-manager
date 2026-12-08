@@ -72,6 +72,12 @@ interface WatchRecord {
   statusKey: string;
   /** Fingerprint of the last successfully observed listing. */
   lastSignature: string | null;
+  /** Entry count from the last full listing, used for adaptive reconciliation backoff. */
+  lastEntryCount: number;
+  /** Directory inode/mtime/ctime stamp from the last full listing. */
+  lastDirStamp: string | null;
+  /** Wall-clock timestamp of the last full listing check. */
+  lastFullCheckAt: number;
   stopped: boolean;
   nativeDisabled: boolean;
   interval: NodeJS.Timeout | null;
@@ -131,12 +137,34 @@ export function createWatchService({ manager, pollIntervalMs = 2000, debounceMs 
     publish(record, { kind: 'watch-status', status: next, ...(code ? { code } : {}) });
   }
 
+  async function dirStampOf(lease: DirectoryLease): Promise<string | null> {
+    if (!lease.handle || typeof lease.handle.stat !== 'function') return null;
+    try {
+      const stat = await lease.handle.stat({ bigint: true });
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function reconcileMinIntervalMs(entryCount: number, hasNativeWatcher: boolean): number {
+    if (hasNativeWatcher) {
+      if (entryCount <= 200) return 0;
+      if (entryCount <= 1000) return Math.max(pollIntervalMs * 5, 10000);
+      return Math.max(pollIntervalMs * 15, 30000);
+    }
+    if (entryCount <= 2000) return 0;
+    return Math.max(pollIntervalMs * 3, 6000);
+  }
+
   async function releaseLease(record: WatchRecord): Promise<void> {
     const watcher = record.watcher;
     record.watcher = null;
     watcher?.close();
     const lease = record.lease;
     record.lease = null;
+    record.lastDirStamp = null;
+    record.lastFullCheckAt = 0;
     await lease?.close();
   }
 
@@ -186,6 +214,18 @@ export function createWatchService({ manager, pollIntervalMs = 2000, debounceMs 
             status(record, 'polling', (error as NodeJS.ErrnoException).code ?? 'WATCH_UNAVAILABLE');
           }
         }
+        const currentDirStamp = await dirStampOf(record.lease);
+        if (record.stopped || stopped) return;
+        const minInterval = reconcileMinIntervalMs(record.lastEntryCount, Boolean(record.watcher));
+        if (reason === 'reconcile'
+          && record.lastSignature !== null
+          && minInterval > 0
+          && currentDirStamp !== null
+          && currentDirStamp === record.lastDirStamp
+          && Date.now() - record.lastFullCheckAt < minInterval) {
+          status(record, record.watcher ? 'watching' : 'polling');
+          return;
+        }
         // Observe through the lease again, not through a raw absolute path. A
         // name the grammar cannot express must not fail the whole observation.
         const listing = await record.lease.listing();
@@ -193,6 +233,9 @@ export function createWatchService({ manager, pollIntervalMs = 2000, debounceMs 
         const signature = listingSignature(listing);
         const changed = record.lastSignature === null || signature !== record.lastSignature;
         record.lastSignature = signature;
+        record.lastEntryCount = listing.entries.length + listing.unaddressable.length;
+        record.lastDirStamp = currentDirStamp;
+        record.lastFullCheckAt = Date.now();
         status(record, record.watcher ? 'watching' : 'polling');
         // A periodic reconciliation is a probe, not a change. Publishing every
         // probe made the Client discard and re-read paged listings on an idle
@@ -255,7 +298,8 @@ export function createWatchService({ manager, pollIntervalMs = 2000, debounceMs 
           if (records.size >= WATCH_MAX_RECORDS) throw new FileManagerError('TOO_MANY_REQUESTS', 'Too many active directory observations.', 429);
           record = {
             key, target, listeners: new Map(), lease: null, watcher: null, inFlight: null, closePromise: null,
-            statusKey: '', lastSignature: null, stopped: false, nativeDisabled: false, interval: null, debounce: null, pendingReason: null,
+            statusKey: '', lastSignature: null, lastEntryCount: 0, lastDirStamp: null, lastFullCheckAt: 0,
+            stopped: false, nativeDisabled: false, interval: null, debounce: null, pendingReason: null,
           };
           records.set(key, record);
           record.interval = setInterval(() => { void refresh(record as WatchRecord, 'reconcile'); }, pollIntervalMs);

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { ZipFile } from 'yazl';
 import { FileManagerError, fail, normalizeError } from '../contracts/errors.js';
-import { HEAVY_IO_QUEUE_LIMIT, LIMIT_DEFAULTS } from '../contracts/limits.js';
+import { DISMISSED_HISTORY_LIMIT, HEAVY_IO_QUEUE_LIMIT, LIMIT_DEFAULTS } from '../contracts/limits.js';
 import type { TaskItemStatus, TaskStatus } from '../contracts/views.js';
 import { toPublicTransfer } from '../contracts/views.js';
 import { chargeVerification, type EntryView, type VerificationBudget } from './io.js';
@@ -113,7 +113,9 @@ export interface TransferServiceOptions {
   manager: Manager;
   limits?: Partial<TransferLimits> | undefined;
   initialTasks?: readonly TransferTask[] | undefined;
+  persistTransfer?: ((record: TransferTask) => Promise<void>) | undefined;
   persistTasks?: ((records: TransferTask[]) => Promise<void>) | undefined;
+  deleteTransfer?: ((id: string) => Promise<void>) | undefined;
   onProgress?: ((task: TransferTask) => unknown) | undefined;
   now?: (() => number) | undefined;
   /** Shared heavy-IO budget; a private one is created when the Host does not pass one. */
@@ -303,7 +305,15 @@ async function consume(request: Request, signal: AbortSignal, consumeChunk: (chu
  * strong fingerprint planning all wait for the same profile-level permits.
  */
 export function createTransferService(options: TransferServiceOptions): TransferService {
-  const { manager, initialTasks = [], persistTasks = async () => {}, onProgress = () => {}, now = Date.now } = options;
+  const {
+    manager,
+    initialTasks = [],
+    persistTransfer,
+    persistTasks = async () => {},
+    deleteTransfer,
+    onProgress = () => {},
+    now = Date.now,
+  } = options;
   const limits = { ...DEFAULT_TRANSFER_LIMITS, ...(options.limits ?? {}) };
   for (const key of Object.keys(DEFAULT_TRANSFER_LIMITS) as Array<keyof TransferLimits>) {
     if (!Number.isSafeInteger(limits[key]) || limits[key] < 1) fail('INVALID_STATE', `Invalid transfer limit: ${key}.`, 500);
@@ -393,11 +403,44 @@ export function createTransferService(options: TransferServiceOptions): Transfer
     return promise;
   }
 
+  async function writeRecord(record: TransferTask, fallbackSnapshot?: () => TransferTask[]): Promise<void> {
+    if (persistTransfer) {
+      await persistTransfer(structuredClone(record));
+      return;
+    }
+    await persistTasks(fallbackSnapshot ? fallbackSnapshot() : rawSnapshot());
+  }
+
+  function prunableTransfer(task: TransferTask, justDismissedId?: string): boolean {
+    return task.dismissed === true
+      && (task.status === 'completed' || task.status === 'cancelled')
+      && !task.error
+      && !task.items.some(item => unfinished(item.status) || item.status === 'failed' || Boolean(item.error))
+      && (task.id === justDismissedId || !historyBusy(task));
+  }
+
+  async function pruneDismissedHistory(justDismissedId?: string): Promise<void> {
+    const candidates = [...tasks.values()].filter(record => prunableTransfer(record, justDismissedId));
+    if (candidates.length <= DISMISSED_HISTORY_LIMIT) return;
+    candidates.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    const excessCount = candidates.length - DISMISSED_HISTORY_LIMIT;
+    const excess = candidates.filter(record => record.id !== justDismissedId).slice(0, excessCount);
+    for (const record of excess) {
+      if (!prunableTransfer(record)) continue;
+      tasks.delete(record.id);
+      runtimes.delete(record.id);
+      if (deleteTransfer) {
+        try { await deleteTransfer(record.id); }
+        catch { /* Best-effort cleanup of dismissed pure-terminal history must never fail the primary action. */ }
+      }
+    }
+  }
+
   async function persist(task: TransferTask): Promise<void> {
     task.updatedAt = now();
     const state = runtime(task);
     state.pendingWrites++;
-    try { await stateOperation(() => persistTasks(rawSnapshot())); }
+    try { await stateOperation(() => writeRecord(task)); }
     finally { state.pendingWrites--; }
     notify(task);
   }
@@ -497,8 +540,12 @@ export function createTransferService(options: TransferServiceOptions): Transfer
       downloadKind = 'zip';
       downloadName = `${base}.zip`;
     } else {
-      const entry = await manager.io.stat({ rootId: input.rootId, path: selected, maxBytes: Math.min(limits.maxFileBytes, limits.maxTaskBytes), signal });
-      if (input.expectedVersion !== undefined && entry.version !== input.expectedVersion) fail('VERSION_CONFLICT', 'The source changed after it was selected.', 409);
+      const entry = await manager.io.stat({ rootId: input.rootId, path: selected, metadataOnly: true, signal });
+      if (entry.kind === 'file') {
+        if (input.expectedVersion !== undefined) expectedFileVersions.set(entry.path, String(input.expectedVersion));
+      } else if (input.expectedVersion !== undefined && entry.version !== input.expectedVersion) {
+        fail('VERSION_CONFLICT', 'The source changed after it was selected.', 409);
+      }
       if (!['file', 'directory'].includes(entry.kind)) fail('UNSUPPORTED_ENTRY', 'Links and special entries cannot be downloaded.', 422);
       await measure(entry, base);
       downloadKind = entry.kind === 'directory' ? 'zip' : 'file';
@@ -566,14 +613,15 @@ export function createTransferService(options: TransferServiceOptions): Transfer
     runtime(task).budget = budget;
     await stateOperation(async () => {
       available();
-      await persistTasks([...rawSnapshot(), structuredClone(task)]);
+      await writeRecord(task, () => [...rawSnapshot(), structuredClone(task)]);
       tasks.set(task.id, task);
       if (closed) {
         runtime(task).cancelled = true;
         for (const item of task.items) item.status = 'cancelled';
         summarize(task);
-        await persistTasks(rawSnapshot());
+        await writeRecord(task);
       }
+      await pruneDismissedHistory();
     });
     notify(task);
     return get(task.id);
@@ -1058,11 +1106,11 @@ export function createTransferService(options: TransferServiceOptions): Transfer
       if (next.direction === 'download') { next.wireBytesTransferred = 0; delete next.completion; }
       delete next.error; summarize(next, false);
       const snapshot = (): TransferTask[] => rawSnapshot().map(value => value.id === id ? structuredClone(next) : value);
-      await persistTasks(snapshot());
+      await writeRecord(next, snapshot);
       if (closed || state.cancelDuringRetry) {
         for (const item of next.items) if (item.status === 'pending') item.status = 'cancelled';
         summarize(next, true);
-        await persistTasks(snapshot());
+        await writeRecord(next, snapshot);
       }
       tasks.set(next.id, next);
       state.cancelled = closed || state.cancelDuringRetry;
@@ -1088,8 +1136,9 @@ export function createTransferService(options: TransferServiceOptions): Transfer
     state.dismissing = true;
     const pending = stateOperation(async () => {
       const next: TransferTask = { ...structuredClone(task), dismissed: true, historyRevision: revision, updatedAt: now() };
-      await persistTasks(rawSnapshot().map(value => value.id === taskId ? next : value));
+      await writeRecord(next, () => rawSnapshot().map(value => value.id === taskId ? next : value));
       tasks.set(taskId as string, next);
+      await pruneDismissedHistory(taskId as string);
     }).finally(() => { state.dismissing = false; notify(taskOf(taskId)); });
     await trackControl(pending);
     return get(taskId);
