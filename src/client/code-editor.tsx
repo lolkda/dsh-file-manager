@@ -29,7 +29,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { EditorState, Annotation, Compartment, type Extension } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { EditorView, keymap, lineNumbers } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import type { LanguageSupport } from '@codemirror/language';
 import type { Translate } from './i18n.js';
@@ -112,6 +112,19 @@ function editorTheme(): Extension {
     },
     '.cm-content': { padding: '16px', tabSize: '2', caretColor: 'var(--dsw-alias-label-primary)' },
     '.cm-line': { padding: '0' },
+    '.cm-gutters': {
+      border: '0',
+      borderRight: '1px solid var(--dsw-alias-border-l1)',
+      backgroundColor: 'var(--dsw-alias-bg-base)',
+      color: 'var(--dsw-alias-label-secondary)',
+      userSelect: 'none',
+    },
+    '.cm-lineNumbers .cm-gutterElement': {
+      padding: '0 10px 0 12px',
+      minWidth: '2.5em',
+      textAlign: 'right',
+      fontVariantNumeric: 'tabular-nums',
+    },
     '.cm-cursor': { borderLeftColor: 'var(--dsw-alias-label-primary)' },
     '.cm-selectionBackground': { backgroundColor: 'var(--dsw-alias-interactive-bg-hover)' },
   });
@@ -335,6 +348,7 @@ export function CodeEditor(props: CodeEditorProps): ReactNode {
             // The stylesheet renders tabs two columns wide, so the state has to
             // agree; changing only the CSS would leave tabs at the default four.
             EditorState.tabSize.of(2),
+            lineNumbers(),
             createHighlightExtension(),
             history(),
             keymap.of([saveKeyBinding(() => propsRef.current, alive), ...defaultKeymap, ...historyKeymap]),
