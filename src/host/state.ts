@@ -51,10 +51,13 @@ export interface OperationState {
   taskOptions: {
     initialTasks: TaskRecord[];
     persistTask(record: TaskRecord): Promise<void>;
+    deleteTask(id: string): Promise<void>;
   };
   transferOptions: {
     initialTasks: TransferTask[];
+    persistTransfer(record: TransferTask): Promise<void>;
     persistTasks(records: TransferTask[]): Promise<void>;
+    deleteTransfer(id: string): Promise<void>;
   };
   close(): Promise<void>;
 }
@@ -100,6 +103,11 @@ export async function openOperationState(ctx: PluginContext): Promise<OperationS
     // A rejected write must never be treated as durable by the next attempt.
     cache.set(record.id as string, serialized);
   }
+  async function remove(table: { delete?(key: string): Promise<boolean> }, cache: Map<string, string>, id: string): Promise<void> {
+    if (typeof table.delete !== 'function') return;
+    await table.delete(id);
+    cache.delete(id);
+  }
   return {
     taskOptions: {
       initialTasks,
@@ -107,15 +115,25 @@ export async function openOperationState(ctx: PluginContext): Promise<OperationS
         const snapshot = structuredClone(record);
         return queued(() => persist(tasks, taskCache, taskRecordSchema.parse(snapshot) as Record<string, unknown>));
       },
+      deleteTask(id) {
+        return queued(() => remove(tasks, taskCache, id));
+      },
     },
     transferOptions: {
       initialTasks: initialTransfers,
+      persistTransfer(record) {
+        const snapshot = structuredClone(record);
+        return queued(() => persist(transfers, transferCache, transferRecordSchema.parse(snapshot) as Record<string, unknown>));
+      },
       persistTasks(records) {
         const snapshot = structuredClone(records);
         return queued(async () => {
           const validated = snapshot.map(record => transferRecordSchema.parse(record) as Record<string, unknown>);
           for (const record of validated) await persist(transfers, transferCache, record);
         });
+      },
+      deleteTransfer(id) {
+        return queued(() => remove(transfers, transferCache, id));
       },
     },
     async close() {

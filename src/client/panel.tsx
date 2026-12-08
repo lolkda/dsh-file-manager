@@ -109,6 +109,25 @@ function useNoSessions(selector: (value: SessionCatalog) => SessionCatalog): Ses
   return selector(useSyncExternalStore(subscribeNothing, () => EMPTY_CATALOG, () => EMPTY_CATALOG));
 }
 
+const ACTIVITY_ITEMS_PREVIEW_LIMIT = 20;
+
+function selectActivityItems<T extends { status: string; error?: unknown }>(
+  items: readonly T[],
+  expanded: boolean,
+): { visible: T[]; hidden: number } {
+  if (expanded || items.length <= ACTIVITY_ITEMS_PREVIEW_LIMIT) {
+    return { visible: [...items], hidden: 0 };
+  }
+  const flagged: T[] = [];
+  const normal: T[] = [];
+  for (const item of items) {
+    if (item.status === 'failed' || item.status === 'cancelled' || Boolean(item.error)) flagged.push(item);
+    else normal.push(item);
+  }
+  const visible = [...flagged, ...normal].slice(0, ACTIVITY_ITEMS_PREVIEW_LIMIT);
+  return { visible, hidden: items.length - visible.length };
+}
+
 export function Panel(props: PanelProps): ReactNode {
   const { t, documents, activity, ui, runtime, notifications, reportTerminal } = props;
   const { Button } = ui;
@@ -160,6 +179,7 @@ export function Panel(props: PanelProps): ReactNode {
   const [closeId, setCloseId] = useState<string | null>(null);
   const [conflictId, setConflictId] = useState<string | null>(null);
   const [surface, setSurface] = useState<'viewer' | 'tasks' | null>(null);
+  const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
   const [fileAttempt, setFileAttempt] = useState<{ rootId: string; path: string; loading: boolean; error: unknown } | null>(null);
 
   const alive = useRef(false);
@@ -1557,6 +1577,9 @@ export function Panel(props: PanelProps): ReactNode {
             {visibleTasks.map(task => {
               const record = task as unknown as TaskView;
               const progress = record.progress ?? { total: 0, completed: 0, failed: 0, skipped: 0, cancelled: 0, bytes: 0, totalBytes: 0 };
+              const expandKey = `task:${record.id}`;
+              const expanded = Boolean(expandedActivities[expandKey]);
+              const { visible, hidden } = selectActivityItems(record.items, expanded);
               return (
                 <article key={record.id} className="fm-notice" data-fm-task-id={record.id} data-fm-task-status={record.status}>
                   <div className="fm-actions">
@@ -1571,37 +1594,72 @@ export function Panel(props: PanelProps): ReactNode {
                     value={progress.totalBytes ? progress.bytes : progress.completed + progress.failed + progress.skipped + progress.cancelled}
                     aria-label={t('tasks')}
                   />
-                  {record.items.map(item => (
-                    <div key={item.id}>
+                  {visible.map(item => (
+                    <div key={item.id} data-fm-activity-item>
                       {`${item.source.path} → ${item.result?.destination?.path ?? item.destination?.path ?? ''}: ${t(`status.${item.status}`)}`}
                       {item.error ? <span>{` · ${errorText(item.error)}`}</span> : null}
                       {item.error?.details?.committed ? <strong>{` · ${t('targetCommitted')}`}</strong> : null}
                     </div>
                   ))}
+                  {record.items.length > ACTIVITY_ITEMS_PREVIEW_LIMIT ? (
+                    <div className="fm-actions">
+                      <ui.Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setExpandedActivities(prev => ({ ...prev, [expandKey]: !prev[expandKey] }))}
+                        data-fm-action="toggle-activity-items"
+                      >
+                        {expanded ? t('collapseItems') : t('showAllItems', { count: hidden })}
+                      </ui.Button>
+                    </div>
+                  ) : null}
                 </article>
               );
             })}
             {visibleTransfers.map(task => {
-              const record = task as unknown as { id: string; status: string; direction?: string; completion?: string; skippedUnsupportedCount?: number; itemsTotal: number; itemsCompleted: number; bytesTransferred: number; bytesTotal: number; items: { id: string; path: string; status: string; error?: { code?: string; details?: { committed?: boolean } } | null }[]; error?: { code?: string } | null };
+              const record = task as unknown as { id: string; status: string; direction?: string; completion?: string; downloadName?: string | null; skippedUnsupportedCount?: number; itemsTotal: number; itemsCompleted: number; bytesTransferred: number; bytesTotal: number; items: { id: string; path: string; status: string; error?: { code?: string; details?: { committed?: boolean } } | null }[]; error?: { code?: string } | null };
               const skipped = typeof record.skippedUnsupportedCount === 'number' && record.skippedUnsupportedCount > 0 ? record.skippedUnsupportedCount : 0;
+              const expandKey = `transfer:${record.id}`;
+              const expanded = Boolean(expandedActivities[expandKey]);
+              const { visible, hidden } = selectActivityItems(record.items, expanded);
               return (
                 <article key={record.id} className="fm-notice" data-fm-transfer-id={record.id} data-fm-transfer-status={record.status}>
                   <div className="fm-actions">
                     <strong>{`${t(record.direction === 'upload' ? 'uploadTask' : 'downloadTask')} · ${t(record.direction === 'download' && record.completion === 'server-stream-finished' ? 'serverFinished' : `status.${record.status}`)}`}</strong>
                     <span>{`${record.itemsCompleted}/${record.itemsTotal} ${t('items')}`}</span>
+                    {record.direction === 'download' && record.status === 'queued' ? button('openDownload', {
+                      disabled: busy > 0 || !allowed.transfers,
+                      onClick: () => setDownload({ id: record.id, downloadName: record.downloadName ?? null, skippedUnsupportedCount: record.skippedUnsupportedCount }),
+                      'data-fm-transfer-action': 'open-download',
+                      'data-fm-transfer-id': record.id,
+                    }) : null}
                     {isActivityRunning(record) ? button('cancelTask', { onClick: () => transferAction('cancel', record), 'data-fm-transfer-action': 'cancel', 'data-fm-transfer-id': record.id }) : null}
                     {!['queued', 'running', 'completed'].includes(record.status) ? button('retry', { disabled: busy > 0 || !canRetryTransfer(record), onClick: () => transferAction('retry', record), 'data-fm-transfer-action': 'retry', 'data-fm-transfer-id': record.id }) : null}
                     {closeActivityButton('transfer', record)}
                   </div>
                   <progress max={Math.max(1, record.bytesTotal)} value={record.bytesTransferred} aria-label={t(record.direction === 'upload' ? 'uploadTask' : 'downloadTask')} />
                   {skipped > 0 ? <div className="fm-note" data-fm-transfer-skipped>{t('downloadSkipped', { count: skipped })}</div> : null}
-                  {record.items.map(item => (
-                    <div key={item.id}>
+                  {visible.map(item => (
+                    <div key={item.id} data-fm-activity-item>
                       {`${item.path}: ${t(`status.${item.status}`)}`}
                       {item.error ? <span>{` · ${errorText(item.error)}`}</span> : null}
                       {item.error?.details?.committed ? <strong>{` · ${t('targetCommitted')}`}</strong> : null}
                     </div>
                   ))}
+                  {record.items.length > ACTIVITY_ITEMS_PREVIEW_LIMIT ? (
+                    <div className="fm-actions">
+                      <ui.Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setExpandedActivities(prev => ({ ...prev, [expandKey]: !prev[expandKey] }))}
+                        data-fm-action="toggle-activity-items"
+                      >
+                        {expanded ? t('collapseItems') : t('showAllItems', { count: hidden })}
+                      </ui.Button>
+                    </div>
+                  ) : null}
                   {record.error ? <div>{errorText(record.error)}</div> : null}
                 </article>
               );

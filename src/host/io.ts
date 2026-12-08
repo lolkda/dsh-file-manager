@@ -187,6 +187,27 @@ function cancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) fail('CANCELLED', 'The operation was cancelled.', 499);
 }
 
+const DIRECTORY_LSTAT_CONCURRENCY = 16;
+
+/** Bounded concurrent mapper that preserves input order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let cursor = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await worker(items[index] as T, index);
+    }
+  }));
+  return results;
+}
+
 function strongVersion(version: unknown): version is string {
   return typeof version === 'string' && /:[0-9a-f]{64}$/.test(version);
 }
@@ -241,12 +262,18 @@ export function createIO<Root>(dependencies: IODependencies<Root>) {
         await lease.verify();
         const before = stamp(await handle.stat({ bigint: true }));
         const children = (await fs.readdir(lease.address)).sort();
+        const stats = await mapWithConcurrency(
+          children,
+          DIRECTORY_LSTAT_CONCURRENCY,
+          name => fs.lstat(fdPath(handle, name), { bigint: true }),
+        );
         const entries: EntryView[] = [];
         const unaddressable: UnaddressableEntry[] = [];
-        for (const name of children) {
+        for (let index = 0; index < children.length; index++) {
+          const name = children[index] as string;
+          const stat = stats[index] as BigIntStats;
           const childPath = ref.path ? `${ref.path}/${name}` : name;
           const violation = pathViolation(childPath, false);
-          const stat = await fs.lstat(fdPath(handle, name), { bigint: true });
           // One name the grammar cannot express must never fail the whole listing.
           if (violation !== undefined) {
             unaddressable.push({ name, kind: kindOf(stat), reason: violation });

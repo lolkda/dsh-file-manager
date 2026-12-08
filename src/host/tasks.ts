@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { FileManagerError, fail, normalizeError } from '../contracts/errors.js';
-import { HEAVY_IO_QUEUE_LIMIT, LIMIT_DEFAULTS } from '../contracts/limits.js';
+import { DISMISSED_HISTORY_LIMIT, HEAVY_IO_QUEUE_LIMIT, LIMIT_DEFAULTS } from '../contracts/limits.js';
 import { toPublicTask, type PublicTaskView, type TaskStatus } from '../contracts/views.js';
 import { chargeVerification, type EntryKind, type EntryView, type VerificationBudget } from './io.js';
 import type { Manager } from './manager.js';
@@ -92,6 +92,7 @@ export interface TaskServiceOptions {
   } | undefined;
   initialTasks?: readonly TaskRecord[] | undefined;
   persistTask?: ((record: TaskRecord) => Promise<void>) | undefined;
+  deleteTask?: ((id: string) => Promise<void>) | undefined;
   onChange?: ((task: PublicTaskView) => unknown) | undefined;
   /** Shared heavy-IO budget; a private one is created when the Host does not pass one. */
   scheduler?: HeavyIoScheduler | undefined;
@@ -141,7 +142,7 @@ interface ActiveRun { controller: AbortController; promise: Promise<void> }
 
 /** Asynchronous task orchestration. Storage and notification remain profile-owned injection points. */
 export function createTaskService(options: TaskServiceOptions): TaskService {
-  const { manager, initialTasks = [], persistTask = async () => {}, onChange = () => {} } = options;
+  const { manager, initialTasks = [], persistTask = async () => {}, deleteTask, onChange = () => {} } = options;
   if (!manager?.io) fail('INVALID_STATE', 'The safe manager I/O capability is required.', 500);
   const io = manager.io;
   const configured = options.limits ?? {};
@@ -176,6 +177,37 @@ export function createTaskService(options: TaskServiceOptions): TaskService {
 
   function quiescent(task: TaskRecord): boolean {
     return terminalStates.has(task.status) && !active.has(task.id) && !requeuing.has(task.id) && !historyUpdates.has(task.id);
+  }
+
+  function hasPendingRecoveryProof(task: TaskRecord, item: TaskItem): boolean {
+    if (!item.checkpoint) return false;
+    if (item.checkpoint.phase === 'publishing' || item.checkpoint.phase === 'renaming' || !item.checkpoint.receipt) return true;
+    return task.operation === 'move' && item.result?.sourceRemoved !== true;
+  }
+
+  function prunableTask(task: TaskRecord, justDismissedId?: string): boolean {
+    return task.dismissed === true
+      && (task.status === 'completed' || task.status === 'cancelled')
+      && !task.persistenceError
+      && !task.items.some(item => item.status === 'failed' || Boolean(item.error) || hasPendingRecoveryProof(task, item))
+      && (task.id === justDismissedId || quiescent(task));
+  }
+
+  async function pruneDismissedHistory(justDismissedId?: string): Promise<void> {
+    const candidates = [...tasks.values()].filter(record => prunableTask(record, justDismissedId));
+    if (candidates.length <= DISMISSED_HISTORY_LIMIT) return;
+    candidates.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    const excessCount = candidates.length - DISMISSED_HISTORY_LIMIT;
+    const excess = candidates.filter(record => record.id !== justDismissedId).slice(0, excessCount);
+    for (const record of excess) {
+      if (!prunableTask(record)) continue;
+      tasks.delete(record.id);
+      if (deleteTask) {
+        const deletion = persistenceTail.then(() => deleteTask(record.id)).catch(() => {});
+        persistenceTail = deletion;
+        await deletion;
+      }
+    }
   }
 
   function nextHistoryRevision(task: TaskRecord): number {
@@ -328,6 +360,7 @@ export function createTaskService(options: TaskServiceOptions): TaskService {
     };
     await save(task);
     tasks.set(task.id, task);
+    await pruneDismissedHistory();
     schedule(task);
     return view(task);
   }
@@ -830,6 +863,7 @@ export function createTaskService(options: TaskServiceOptions): TaskService {
     try {
       await save(candidate, false);
       tasks.set(current.id, candidate);
+      await pruneDismissedHistory(current.id);
     } finally {
       historyUpdates.delete(current.id);
       notify(taskOf(current.id));

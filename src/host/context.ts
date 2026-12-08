@@ -25,6 +25,7 @@ export interface ConnectionService {
 export interface StorageTable {
   entries(): IterableIterator<[string, unknown]>;
   put(key: string, value: unknown): Promise<void>;
+  delete?(key: string): Promise<boolean>;
 }
 
 export interface StorageDomainHandle {

@@ -397,10 +397,17 @@ export function createFileManagerRouter(options: FileManagerRouterOptions): (req
       ...(options.maxQueuedEvents !== undefined ? { maxQueuedEvents: options.maxQueuedEvents } : {}),
     })
     : undefined;
+  const resolvedLimits = options.limits ?? resolveLimits();
   const active = new Map<RouteId, number>();
 
+  function admissionLimit(route: RouteId): number {
+    return route === 'download'
+      ? Math.max(routeAdmission(route), resolvedLimits.transferConcurrency)
+      : routeAdmission(route);
+  }
+
   function admit(route: RouteId): () => void {
-    const limit = routeAdmission(route);
+    const limit = admissionLimit(route);
     const current = active.get(route) ?? 0;
     if (current >= limit) fail('TOO_MANY_REQUESTS', 'Too many concurrent file-manager requests; retry once they finish.', 429);
     active.set(route, current + 1);
@@ -410,6 +417,52 @@ export function createFileManagerRouter(options: FileManagerRouterOptions): (req
       released = true;
       active.set(route, Math.max(0, (active.get(route) ?? 1) - 1));
     };
+  }
+
+  /**
+   * Bind an admission slot to the lifetime of a streaming response body so long-lived
+   * SSE and download streams cannot release their slot as soon as headers are returned.
+   */
+  function trackStreamResponse(response: Response, release: () => void, signal: AbortSignal): Response {
+    const body = response.body;
+    if (response.status !== 200 || !body) {
+      release();
+      return response;
+    }
+    const reader = body.getReader();
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      release();
+    };
+    const onAbort = (): void => {
+      void reader.cancel().catch(() => {}).finally(finish);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    const tracked = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const chunk = await reader.read();
+          if (chunk.done) {
+            finish();
+            controller.close();
+          } else {
+            controller.enqueue(chunk.value);
+          }
+        } catch (error) {
+          finish();
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        try { await reader.cancel(reason); }
+        finally { finish(); }
+      },
+    }, { highWaterMark: 0 });
+    return new Response(tracked, { status: response.status, statusText: response.statusText, headers: response.headers });
   }
 
   const handlers: Record<RouteId, (request: Request) => Promise<Response>> = {
@@ -451,8 +504,17 @@ export function createFileManagerRouter(options: FileManagerRouterOptions): (req
       await request.body?.cancel().catch(() => {});
       return errorResult(error);
     }
-    try { return await handlers[route](request); }
-    finally { release(); }
+    let handedOff = false;
+    try {
+      const response = await handlers[route](request);
+      if (route === 'events' || route === 'download') {
+        handedOff = true;
+        return trackStreamResponse(response, release, request.signal);
+      }
+      return response;
+    } finally {
+      if (!handedOff) release();
+    }
   };
 }
 

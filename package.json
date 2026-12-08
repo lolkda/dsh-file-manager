@@ -1,6 +1,6 @@
 {
   "name": "@lolkda/dsh-file-manager",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Independent DSH file manager rooted at the Host filesystem",
   "keywords": [
     "dsh",
