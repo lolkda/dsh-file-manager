@@ -567,6 +567,8 @@ export const PublicTransferViewSchema = z.object({
   completion: z.literal('server-stream-finished').optional(),
   downloadKind: z.enum(['zip', 'file']).optional(),
   downloadName: z.string().min(1).optional(),
+  /** Number of links or special entries skipped while planning a download archive. */
+  skippedUnsupportedCount: NonNegativeIntegerSchema.optional(),
   cancelRequested: z.literal(true).optional(),
   error: PublicErrorSchema.optional(),
   items: z.array(PublicTransferItemSchema),
@@ -980,6 +982,10 @@ export function toPublicTransfer(task: unknown): PublicTransferView {
     ...optional('wireBytesTransferred', optionalInteger(record, 'wireBytesTransferred')),
     ...optional('downloadKind', optionalString(record, 'downloadKind')),
     ...optional('downloadName', optionalString(record, 'downloadName')),
+    ...(() => {
+      const skipped = optionalInteger(record, 'skippedUnsupportedCount');
+      return skipped && skipped > 0 ? { skippedUnsupportedCount: skipped } : {};
+    })(),
     ...(record.completion === 'server-stream-finished' ? { completion: 'server-stream-finished' as const } : {}),
     ...(record.cancelRequested === true ? { cancelRequested: true as const } : {}),
     ...optional('error', error),

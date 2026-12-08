@@ -152,7 +152,7 @@ export function Panel(props: PanelProps): ReactNode {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [pastePlan, setPastePlan] = useState<PastePlan | null>(null);
   const [uploadPlan, setUploadPlan] = useState<UploadPlan | null>(null);
-  const [download, setDownload] = useState<{ id: string; downloadName?: string | null } | null>(null);
+  const [download, setDownload] = useState<{ id: string; downloadName?: string | null; skippedUnsupportedCount?: number | undefined } | null>(null);
   const [referencePlan, setReferencePlan] = useState<{ mention: string }[] | null>(null);
   const [referenceSession, setReferenceSession] = useState('');
   const [busy, setBusy] = useState(0);
@@ -225,8 +225,13 @@ export function Panel(props: PanelProps): ReactNode {
   const closing = documentState.documents.find(item => item.id === closeId) ?? null;
   const conflicting = documentState.documents.find(item => item.id === conflictId && item.external) ?? null;
   const findDocument = (id: string | null): OpenDocument | undefined => (id === null ? undefined : documents.getSnapshot().documents.find(item => item.id === id));
-  const errorText = (failure: unknown): string => {
+  const errorText = (failure: unknown, context?: 'text' | 'download'): string => {
     const code = typeof failure === 'object' && failure !== null ? (failure as { code?: unknown }).code : undefined;
+    if (code === 'UNSUPPORTED_ENTRY' && context) {
+      const contextualKey = context === 'download' ? 'error.UNSUPPORTED_ENTRY_DOWNLOAD' : 'error.UNSUPPORTED_ENTRY_TEXT';
+      const contextual = t(contextualKey);
+      if (contextual !== contextualKey) return contextual;
+    }
     const key = `error.${String(code)}`;
     const translated = t(key);
     return translated === key ? t('error.IO_ERROR') : translated;
@@ -317,7 +322,7 @@ export function Panel(props: PanelProps): ReactNode {
     });
   }
 
-  async function run<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  async function run<T>(operation: () => Promise<T>, options: { errorContext?: 'text' | 'download' } = {}): Promise<T | undefined> {
     if (!alive.current) return undefined;
     setBusy(value => value + 1);
     setError(null);
@@ -329,7 +334,9 @@ export function Panel(props: PanelProps): ReactNode {
       // lands after unmount is still reported. A plugin teardown (the runtime
       // signal is aborted) and a user cancel are not failures at all.
       const ownedByDialog = alive.current && nestedDialog;
-      if (!ownedByDialog && failureCode(failure) !== 'CANCELLED' && !runtime.controller.signal.aborted) notifyFailure(failure);
+      if (!ownedByDialog && failureCode(failure) !== 'CANCELLED' && !runtime.controller.signal.aborted) {
+        notifyFailure(failure, options.errorContext ? { title: errorText(failure, options.errorContext) } : {});
+      }
       // The inline error stays bound to the live view: a dialog that is gone cannot
       // show it, and a late response must never write into a newer view's state.
       if (alive.current && lifetime.current?.signal.aborted !== true) setError(failure);
@@ -1078,7 +1085,7 @@ export function Panel(props: PanelProps): ReactNode {
       reportTerminal('transfer', result);
       activity.put('transfers', result as never);
       if (action === 'retry') {
-        if (task.direction === 'download') setDownload({ id: result.id, downloadName: result.downloadName ?? null });
+        if (task.direction === 'download') setDownload({ id: result.id, downloadName: result.downloadName ?? null, skippedUnsupportedCount: result.skippedUnsupportedCount });
         else if (source) { source.cancelled = false; source.controller = new AbortController(); retry = result.id; }
       }
     });
@@ -1094,18 +1101,32 @@ export function Panel(props: PanelProps): ReactNode {
     // A download that already finished server-side is this action's outcome.
     reportTerminal('transfer', task);
     activity.put('transfers', task as never);
-    if (alive.current) setDownload({ id: task.id, downloadName: task.downloadName ?? null });
+    if (alive.current) setDownload({ id: task.id, downloadName: task.downloadName ?? null, skippedUnsupportedCount: task.skippedUnsupportedCount });
+  }
+  async function prepareMultiDownload(targetRootId: string, containerPath: string, entries: readonly EntrySnapshot[]): Promise<void> {
+    const task = await api.control({
+      op: 'transfers.begin', requestId: api.requestId(), direction: 'download',
+      rootId: targetRootId, path: containerPath,
+      targets: entries.map(entry => ({ path: entry.path })),
+    }, { persistent: true });
+    reportTerminal('transfer', task);
+    activity.put('transfers', task as never);
+    if (alive.current) setDownload({ id: task.id, downloadName: task.downloadName ?? null, skippedUnsupportedCount: task.skippedUnsupportedCount });
   }
   const beginDownload = (): void => { void run(async () => {
-    if (!allowed.transfers || !rootId || selectedEntries.length > 1) return;
+    if (!allowed.transfers || !rootId) return;
+    if (selectedEntries.length > 1) {
+      await prepareMultiDownload(rootId, directory, selectedEntries);
+      return;
+    }
     const entry = selectedEntries[0];
     await prepareDownload({ rootId, path: entry?.path ?? directory }, Boolean(entry));
-  }); };
+  }, { errorContext: 'download' }); };
   const downloadViewedFile = (): void => { void run(async () => {
     const target = fileAttempt ?? active;
     if (!allowed.transfers || !target || busy > 0) return;
     await prepareDownload({ rootId: target.rootId, path: target.path }, true);
-  }); };
+  }, { errorContext: 'download' }); };
 
   const beginReference = (): void => { void run(async () => {
     if (!allowed.references || !runtime.openSession || !selectedEntries.length) return;
@@ -1463,7 +1484,7 @@ export function Panel(props: PanelProps): ReactNode {
         </div>
         {fileAttempt ? <div className="fm-viewer-attempt" aria-busy={fileAttempt.loading} data-fm-file-attempt={fileAttempt.loading ? 'loading' : 'failed'}>
           {fileAttempt.loading ? <div className="fm-placeholder" role="status">{t('loading')}</div> : <>
-            <div className="fm-error" role="alert">{errorText(fileAttempt.error)}</div>
+            <div className="fm-error" role="alert">{errorText(fileAttempt.error, 'text')}</div>
             {button('viewerDownload', { disabled: !allowed.transfers || busy > 0, onClick: downloadViewedFile, 'data-fm-action': 'download-viewed-file' })}
           </>}
         </div> : null}
@@ -1561,7 +1582,8 @@ export function Panel(props: PanelProps): ReactNode {
               );
             })}
             {visibleTransfers.map(task => {
-              const record = task as unknown as { id: string; status: string; direction?: string; completion?: string; itemsTotal: number; itemsCompleted: number; bytesTransferred: number; bytesTotal: number; items: { id: string; path: string; status: string; error?: { code?: string; details?: { committed?: boolean } } | null }[]; error?: { code?: string } | null };
+              const record = task as unknown as { id: string; status: string; direction?: string; completion?: string; skippedUnsupportedCount?: number; itemsTotal: number; itemsCompleted: number; bytesTransferred: number; bytesTotal: number; items: { id: string; path: string; status: string; error?: { code?: string; details?: { committed?: boolean } } | null }[]; error?: { code?: string } | null };
+              const skipped = typeof record.skippedUnsupportedCount === 'number' && record.skippedUnsupportedCount > 0 ? record.skippedUnsupportedCount : 0;
               return (
                 <article key={record.id} className="fm-notice" data-fm-transfer-id={record.id} data-fm-transfer-status={record.status}>
                   <div className="fm-actions">
@@ -1572,6 +1594,7 @@ export function Panel(props: PanelProps): ReactNode {
                     {closeActivityButton('transfer', record)}
                   </div>
                   <progress max={Math.max(1, record.bytesTotal)} value={record.bytesTransferred} aria-label={t(record.direction === 'upload' ? 'uploadTask' : 'downloadTask')} />
+                  {skipped > 0 ? <div className="fm-note" data-fm-transfer-skipped>{t('downloadSkipped', { count: skipped })}</div> : null}
                   {record.items.map(item => (
                     <div key={item.id}>
                       {`${item.path}: ${t(`status.${item.status}`)}`}
@@ -1599,7 +1622,7 @@ export function Panel(props: PanelProps): ReactNode {
       />
       <PasteDialog {...dialogContext} error={error} tasks={allowed.tasks === true} plan={pastePlan} onCancel={() => setPastePlan(null)} onChange={changePaste} onConfirm={submitPaste} />
       <UploadDialog {...dialogContext} error={error} transfers={allowed.transfers === true} plan={uploadPlan} onCancel={() => setUploadPlan(null)} onChange={changeUpload} onConfirm={submitUpload} />
-      <DownloadDialog {...dialogContext} downloadUrl={download ? api.downloadUrl(download.id) : ''} task={download ? { id: download.id, downloadName: download.downloadName ?? null } as never : null} onClose={() => setDownload(null)} />
+      <DownloadDialog {...dialogContext} downloadUrl={download ? api.downloadUrl(download.id) : ''} task={download ? { id: download.id, downloadName: download.downloadName ?? null, skippedUnsupportedCount: download.skippedUnsupportedCount } as never : null} onClose={() => setDownload(null)} />
       <ReferenceDialog {...dialogContext} error={error} plan={referencePlan} sessionId={referenceSession} sessions={sessionOptions} onCancel={() => setReferencePlan(null)} onChange={setReferenceSession} onConfirm={submitReference} />
       <CloseDialog {...dialogContext} write={allowed.write === true} document={closing ? { path: closing.path, saving: closing.saving, missing: closing.missing } : null} onCancel={() => setCloseId(null)} onDiscard={() => { if (closing && documents.close(closing.id, { discard: true })) setCloseId(null); }} onSaveClose={saveAndClose} />
       <ConflictDialog {...dialogContext} document={conflicting?.external ? { path: conflicting.path, draft: conflicting.draft, external: { text: conflicting.external.text } } : null} onCancel={() => setConflictId(null)} onRebase={() => { if (conflicting) documents.rebase(conflicting.id); setConflictId(null); setError(null); }} />
