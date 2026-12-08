@@ -158,8 +158,8 @@ test('grouped actions preserve zero/single/multi-selection and clipboard admissi
   await view.click(action('copy'));
   assertDisabled(view, ['paste'], false);
   await view.select('second.txt');
-  assertDisabled(view, ['rename', 'download'], true);
-  assertDisabled(view, ['delete', 'copy', 'copy-selected-paths', 'cut', 'reference', 'paste', 'clear-selection'], false);
+  assertDisabled(view, ['rename'], true);
+  assertDisabled(view, ['delete', 'copy', 'copy-selected-paths', 'cut', 'reference', 'paste', 'download', 'clear-selection'], false);
 });
 
 test('read-only capability degradation keeps groups discoverable but mutation/transfer/reference actions disabled', async t => {

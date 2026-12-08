@@ -84,6 +84,7 @@ export interface TransferTask {
   destinationIdentity?: string | undefined;
   downloadKind?: 'zip' | 'file' | undefined;
   downloadName?: string | undefined;
+  skippedUnsupportedCount?: number | undefined;
   wireBytesTransferred?: number | undefined;
   completion?: 'server-stream-finished' | undefined;
   cancelRequested?: boolean | undefined;
@@ -126,6 +127,7 @@ export interface TransferBeginInput {
   path?: unknown;
   expectedVersion?: unknown;
   items?: unknown;
+  targets?: unknown;
   taskId?: unknown;
 }
 
@@ -186,6 +188,47 @@ function manifest(sources: unknown, limits: TransferLimits): TransferItem[] {
   return [...items.values()]
     .sort((a, b) => a.path.split('/').length - b.path.split('/').length)
     .map(item => ({ ...item, id: randomUUID(), status: 'pending' as const, bytesTransferred: 0, committed: false }));
+}
+
+interface DownloadTargetSpec {
+  readonly path: string;
+  readonly leaf: string;
+  readonly expectedVersion?: string | undefined;
+}
+
+function downloadTargets(sources: unknown, limits: TransferLimits): DownloadTargetSpec[] {
+  if (!Array.isArray(sources) || !sources.length) fail('INVALID_MANIFEST', 'A nonempty download target list is required.');
+  if (sources.length > limits.maxTaskEntries) fail('TOO_LARGE', 'The download exceeds its entry limit.', 413);
+  const seenPaths = new Set<string>();
+  const seenLeaves = new Set<string>();
+  const parsed: DownloadTargetSpec[] = [];
+  for (const source of sources as Array<Record<string, unknown>>) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) fail('INVALID_MANIFEST', 'Every download target must be an object.');
+    const targetPath = relativePath(source.path, false);
+    if (seenPaths.has(targetPath)) fail('INVALID_MANIFEST', 'Duplicate download targets are not allowed.');
+    seenPaths.add(targetPath);
+    const leaf = targetPath.split('/').at(-1) as string;
+    relativePath(leaf, false);
+    if (seenLeaves.has(leaf)) fail('INVALID_MANIFEST', 'Download targets must have unique top-level names.');
+    seenLeaves.add(leaf);
+    if (source.expectedVersion !== undefined && (typeof source.expectedVersion !== 'string' || !source.expectedVersion)) {
+      fail('INVALID_REQUEST', 'Download target expectedVersion must be a nonempty string.');
+    }
+    parsed.push({
+      path: targetPath,
+      leaf,
+      ...(source.expectedVersion !== undefined ? { expectedVersion: source.expectedVersion } : {}),
+    });
+  }
+  const ordered = [...seenPaths].sort();
+  for (let index = 1; index < ordered.length; index++) {
+    const previous = ordered[index - 1] as string;
+    const current = ordered[index] as string;
+    if (current.startsWith(`${previous}/`)) {
+      fail('INVALID_MANIFEST', 'Download targets cannot overlap as ancestor and descendant.');
+    }
+  }
+  return parsed;
 }
 
 /** Normalize any thrown value into the transfer profile's stable failure. */
@@ -376,24 +419,29 @@ export function createTransferService(options: TransferServiceOptions): Transfer
   const entryRef = (rootId: string, relativePathValue: string) => ({ rootId, path: relativePathValue });
 
   async function prepareDownload(input: TransferBeginInput, selected: string, signal: AbortSignal, budget: VerificationBudget): Promise<{
-    items: TransferItem[]; downloadKind: 'zip' | 'file'; downloadName: string;
+    items: TransferItem[]; downloadKind: 'zip' | 'file'; downloadName: string; skippedUnsupportedCount: number;
   }> {
     const rootId = String(input.rootId);
-    const entry = await manager.io.stat({ rootId: input.rootId, path: selected, maxBytes: Math.min(limits.maxFileBytes, limits.maxTaskBytes), signal });
-    if (input.expectedVersion !== undefined && entry.version !== input.expectedVersion) fail('VERSION_CONFLICT', 'The source changed after it was selected.', 409);
-    // An archive needs a member name, and the root's label is its own path (`/`),
-    // which no archive member may be called.
     const rootLabel = manager.getRoot().label;
     const base = selected.split('/').at(-1) || (rootLabel === '/' ? 'root' : rootLabel);
     relativePath(base);
     const items: TransferItem[] = [];
     let total = 0;
+    let skippedUnsupportedCount = 0;
+    const maxSkipped = Math.max(100000, limits.maxTaskEntries * 10);
+    const recordSkipped = (): void => {
+      skippedUnsupportedCount += 1;
+      if (skippedUnsupportedCount > maxSkipped) fail('TOO_LARGE', 'The download exceeds its scanned entry limit.', 413);
+    };
     // Pass one reads no file content: it only enumerates the tree, so the whole
     // manifest is known (and charged) before any hashing starts.
     async function measure(current: EntryView, archivePath: string): Promise<void> {
       available(); cancelled(signal);
       relativePath(current.path, true); relativePath(archivePath);
-      if (!['file', 'directory'].includes(current.kind)) fail('UNSUPPORTED_ENTRY', 'The selected tree contains a link or special entry; it cannot be archived.', 422);
+      if (!['file', 'directory'].includes(current.kind)) {
+        recordSkipped();
+        return;
+      }
       const size = current.kind === 'file' ? current.size : 0;
       if (!Number.isSafeInteger(size) || size < 0 || size > limits.maxFileBytes || total + size > limits.maxTaskBytes || items.length >= limits.maxTaskEntries) fail('TOO_LARGE', 'The download exceeds its byte or entry limit.', 413);
       total += size;
@@ -415,13 +463,48 @@ export function createTransferService(options: TransferServiceOptions): Transfer
             fail('UNREPRESENTABLE_REFERENCE', 'This directory contains an entry name that cannot be represented safely by the current path grammar; it cannot be archived.', 422);
           }
           children = listing.entries;
-          if (items.length + children.length > limits.maxTaskEntries) fail('TOO_LARGE', 'The download exceeds its entry limit.', 413);
+          const supportedChildren = children.filter(child => child.kind === 'file' || child.kind === 'directory').length;
+          if (items.length + supportedChildren > limits.maxTaskEntries) fail('TOO_LARGE', 'The download exceeds its entry limit.', 413);
         } finally { await lease.close(); }
         for (const child of children) await measure(child, `${archivePath}/${child.name}`);
         if ((await manager.io.stat({ ...entryRef(rootId, current.path), metadataOnly: true })).version !== current.version) fail('VERSION_CONFLICT', 'The directory changed during download planning.', 409);
       }
     }
-    await measure(entry, base);
+
+    const expectedFileVersions = new Map<string, string>();
+    let downloadKind: 'zip' | 'file';
+    let downloadName: string;
+
+    if (input.targets !== undefined) {
+      const targets = downloadTargets(input.targets, limits);
+      for (const target of targets) {
+        cancelled(signal);
+        const entry = await manager.io.stat({ rootId: input.rootId, path: target.path, metadataOnly: true, signal });
+        if (entry.kind === 'file') {
+          if (target.expectedVersion !== undefined) expectedFileVersions.set(entry.path, target.expectedVersion);
+        } else if (target.expectedVersion !== undefined && entry.version !== target.expectedVersion) {
+          fail('VERSION_CONFLICT', 'The source changed after it was selected.', 409);
+        }
+        if (!['file', 'directory'].includes(entry.kind)) {
+          recordSkipped();
+          continue;
+        }
+        await measure(entry, target.leaf);
+      }
+      if (!items.length) {
+        fail('UNSUPPORTED_ENTRY', 'No downloadable regular files or directories were selected; links and special entries cannot be archived.', 422);
+      }
+      downloadKind = 'zip';
+      downloadName = `${base}.zip`;
+    } else {
+      const entry = await manager.io.stat({ rootId: input.rootId, path: selected, maxBytes: Math.min(limits.maxFileBytes, limits.maxTaskBytes), signal });
+      if (input.expectedVersion !== undefined && entry.version !== input.expectedVersion) fail('VERSION_CONFLICT', 'The source changed after it was selected.', 409);
+      if (!['file', 'directory'].includes(entry.kind)) fail('UNSUPPORTED_ENTRY', 'Links and special entries cannot be downloaded.', 422);
+      await measure(entry, base);
+      downloadKind = entry.kind === 'directory' ? 'zip' : 'file';
+      downloadName = entry.kind === 'directory' ? `${base}.zip` : base;
+    }
+
     chargeVerification(budget, total);
     // Pass two promotes every file to a content-bound version, bounded by the
     // size the plan observed; never reinterpret or truncate version strings.
@@ -430,9 +513,11 @@ export function createTransferService(options: TransferServiceOptions): Transfer
       if (item.kind !== 'file') continue;
       const strong = await manager.io.stat({ ...entryRef(rootId, item.path), maxBytes: item.size, signal, budget, expectedVersion: item.version });
       if (strong.kind !== 'file' || strong.identity !== item.identity || strong.size !== item.size) fail('VERSION_CONFLICT', 'An archive member changed during fingerprint planning.', 409);
+      const expected = expectedFileVersions.get(item.path);
+      if (expected !== undefined && strong.version !== expected) fail('VERSION_CONFLICT', 'The source changed after it was selected.', 409);
       item.version = strong.version; item.sha256 = strong.sha256; item.mode = strong.mode; item.modifiedAt = strong.modifiedAt;
     }
-    return { items, downloadKind: entry.kind === 'directory' ? 'zip' : 'file', downloadName: entry.kind === 'directory' ? `${base}.zip` : base };
+    return { items, downloadKind, downloadName, skippedUnsupportedCount };
   }
 
   async function begin(input: TransferBeginInput = {}, requestSignal?: AbortSignal): Promise<TransferTask> {
@@ -454,6 +539,7 @@ export function createTransferService(options: TransferServiceOptions): Transfer
     let items: TransferItem[];
     let downloadInfo: Partial<TransferTask> = {};
     if (direction === 'upload') {
+      if (input.targets !== undefined) fail('INVALID_REQUEST', 'Upload requests cannot include download targets.');
       items = manifest(input.items, limits);
       for (const item of items) relativePath(join(destination, item.path));
       const container = await manager.io.stat({ rootId: input.rootId, path: destination, signal });
@@ -464,7 +550,11 @@ export function createTransferService(options: TransferServiceOptions): Transfer
     } else {
       const prepared = await scheduler.run(() => prepareDownload(input, destination, signal, budget), { signal });
       items = prepared.items;
-      downloadInfo = { downloadKind: prepared.downloadKind, downloadName: prepared.downloadName };
+      downloadInfo = {
+        downloadKind: prepared.downloadKind,
+        downloadName: prepared.downloadName,
+        ...(prepared.skippedUnsupportedCount > 0 ? { skippedUnsupportedCount: prepared.skippedUnsupportedCount } : {}),
+      };
     }
     const task: TransferTask = {
       id: randomUUID(), type: 'transfer', direction,

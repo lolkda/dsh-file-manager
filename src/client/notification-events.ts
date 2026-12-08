@@ -104,10 +104,17 @@ function publishTerminal(
   notifications: NotificationStore, t: Translate, kind: 'tasks' | 'transfers',
   record: ActivityView, key: string, options: TerminalReportOptions,
 ): string | null {
+  const skipped = kind === 'transfers' && field(record, 'direction') === 'download'
+    ? field(record, 'skippedUnsupportedCount')
+    : undefined;
+  const skippedMessage = typeof skipped === 'number' && Number.isSafeInteger(skipped) && skipped > 0
+    ? t('downloadSkipped', { count: skipped })
+    : undefined;
+  const message = options.message ?? skippedMessage;
   const input: NotificationInput = {
     level: terminalLevel(record.status),
     title: terminalTitle(t, kind, record),
-    ...(options.message !== undefined ? { message: options.message } : {}),
+    ...(message !== undefined ? { message } : {}),
     ...(options.code !== undefined ? { code: options.code } : {}),
     action: { kind: 'surface', surface: 'tasks' },
     dedupeKey: key,

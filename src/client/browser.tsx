@@ -222,7 +222,7 @@ export function FileSection(props: FileSectionProps): ReactNode {
           })}
           {button({ t, ui }, 'cut', { disabled: !capabilities.tasks || !selectedEntries.length || busy > 0 || selectionSaving, onClick: () => actions.copySelection('move'), 'data-fm-action': 'cut' })}
           {button({ t, ui }, 'paste', { disabled: !capabilities.tasks || !clipboard || !rootId || busy > 0, onClick: actions.preparePaste, 'data-fm-action': 'paste' })}
-          {button({ t, ui }, 'download', { disabled: !capabilities.transfers || !rootId || selectedEntries.length > 1 || busy > 0, onClick: actions.beginDownload, 'data-fm-action': 'download' })}
+          {button({ t, ui }, 'download', { disabled: !capabilities.transfers || !rootId || busy > 0, onClick: actions.beginDownload, 'data-fm-action': 'download' })}
           {button({ t, ui }, 'reference', { disabled: !capabilities.references || !selectedEntries.length || busy > 0, onClick: actions.beginReference, 'data-fm-action': 'reference' })}
           {button({ t, ui }, 'clearSelection', {
             disabled: !rootId || busy > 0 || !selectedEntries.length,

@@ -410,6 +410,9 @@ export function DownloadDialog({ t, ui, downloadUrl, task, onClose }: DialogCont
   onClose: () => void;
 }): ReactNode {
   if (!task) return null;
+  const skipped = typeof task.skippedUnsupportedCount === 'number' && task.skippedUnsupportedCount > 0
+    ? task.skippedUnsupportedCount
+    : 0;
   return (
     <ui.Modal
       contentClassName="dsh-fm-dialog"
@@ -418,10 +421,11 @@ export function DownloadDialog({ t, ui, downloadUrl, task, onClose }: DialogCont
       title={t('downloadTitle')}
       closeLabel={t('close')}
       description={t('downloadNote')}
-      footer={dialogButton({ t, ui }, 'close', { onClick: onClose })}
+      footer={dialogButton({ t, ui }, 'close', { onClick: onClose, 'data-fm-action': 'download-close' })}
     >
       <div className="fm-dialog-content">
         <p data-fm-download-note>{t('downloadNote')}</p>
+        {skipped > 0 ? <p className="fm-notice" data-fm-download-skipped>{t('downloadSkipped', { count: skipped })}</p> : null}
         <a href={downloadUrl} download={task.downloadName ?? ''} data-fm-download>{t('downloadStart')}</a>
       </div>
     </ui.Modal>

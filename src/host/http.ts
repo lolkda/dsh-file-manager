@@ -196,7 +196,7 @@ export function createControlHandler(options: ControlHandlerOptions): (request: 
           const transferInput = {
             op: operation,
             rootId: input.rootId, path: input.path, direction: input.direction,
-            items: input.items, taskId: input.taskId, expectedVersion: input.expectedVersion,
+            items: input.items, targets: input.targets, taskId: input.taskId, expectedVersion: input.expectedVersion,
           };
           if (operation === 'transfers.list') value = (await service.control(transferInput, request.signal) as unknown[]).map(toPublicTransfer);
           else if (operation === 'transfers.get') value = toPublicTransfer(await service.control(transferInput, request.signal));

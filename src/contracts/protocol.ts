@@ -397,11 +397,17 @@ export const UploadSourceSchema = z.object({
   expectedVersion: EchoedVersionSchema.optional(),
 });
 
+export const DownloadTargetSchema = z.object({
+  path: TransferPathSchema,
+  /** Optional version guard for this selected entry. */
+  expectedVersion: EchoedVersionSchema.optional(),
+});
+
 export const TransfersBeginRequestSchema = z.object({
   op: z.literal('transfers.begin'),
   direction: z.enum(['upload', 'download']),
   rootId: RootIdSchema,
-  /** Upload destination directory, or the entry to download; `''` is the root. */
+  /** Upload destination directory, single download target, or multi-download container directory (`''` is the root). */
   path: TransferPathSchema,
   /**
    * Upload manifest; absent for a download. The count, duplicate-path and
@@ -411,6 +417,8 @@ export const TransfersBeginRequestSchema = z.object({
   items: z.array(UploadSourceSchema).optional(),
   /** Download only: refuse if the selected entry already changed. */
   expectedVersion: EchoedVersionSchema.optional(),
+  /** Download only: multiple selected entries to archive into one flat top-level ZIP. */
+  targets: z.array(DownloadTargetSchema).optional(),
   ...mutationEnvelope,
 });
 export const TransfersBeginResultSchema = PublicTransferViewSchema;

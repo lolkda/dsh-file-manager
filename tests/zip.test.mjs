@@ -68,14 +68,18 @@ test('a selected empty root directory is downloadable without authorizing its ab
   assert.deepEqual([...entries.keys()], ['root/']);
 });
 
-test('ZIP preflight rejects links rather than silently following or omitting them', async t => {
+test('ZIP preflight skips links in a directory without following them and records the skipped count', async t => {
   const { root, base, service, grant } = await fixture(t);
   assert.equal(typeof service.handleDownload, 'function');
   await mkdir(path.join(root, 'tree'));
+  await writeFile(path.join(root, 'tree/ok.txt'), 'inside');
   await writeFile(path.join(base, 'outside'), 'outside');
   await symlink(path.join(base, 'outside'), path.join(root, 'tree/link'));
-  await assert.rejects(service.begin({ direction: 'download', rootId: grant.id, path: 'tree' }), { code: 'UNSUPPORTED_ENTRY' });
-  assert.deepEqual(service.list(), []);
+  const task = await service.begin({ direction: 'download', rootId: grant.id, path: 'tree' });
+  assert.equal(task.skippedUnsupportedCount, 1);
+  const entries = await unzip(Buffer.from(await (await download(service, task)).arrayBuffer()));
+  assert.deepEqual([...entries.keys()], ['tree/', 'tree/ok.txt']);
+  assert.equal(entries.get('tree/ok.txt').toString(), 'inside');
 });
 
 test('ZIP preflight enforces actual file bytes and recursive entry limits', async t => {
